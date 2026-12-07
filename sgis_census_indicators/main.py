@@ -94,11 +94,9 @@ def save_file(content, file_name, file_type):
     :param file_name: 저장하고자 하는 로컬 파일명
     :param file_type: 저장하고자 하는 파일 형태 (json)
     """
-    if file_type != "json":
-        raise ValueError("S3에 업로드할 파일의 유형은 JSON이어야 합니다.")
-
-    with jsonlines.open(file_name, "w") as file:
-        file.write_all(content)
+    if file_type == "json":
+        with jsonlines.open(file_name, "w") as file:
+            file.write_all(content)
 
 
 def upload_to_s3(file_name, bucket_name, object_name):
@@ -132,9 +130,9 @@ def main():
         "-i" : 데이터 수집 초기 여부, "y" 또는 "n" (그외는 에러 처리), 필수 값
         "-a" : 행정구역코드 (5자리), 옵션 값
         "-y" : 기준연도, 옵션값
-    * Argument "-i" 값이 "y"일 경우 2015년부터 2023년까지 전국 데이터를 조회해 행정구역별로 저장
+    * Argument "-i" 값이 "y"일 경우 2015년부터 2023년까지 서울 25개 자치구의 데이터를 조회해 구별로 저장
     * Argument "-i" 값이 "n"일 경우 입력받은 "-a", "-y" 값을 이용해서 데이터 수집 처리
-    * 로컬 저장 경로는 sgis_census_indicators/results/total_statics/total_year=[연도]/total_adm_cd=[코드]/result.json
+    * 로컬 저장 경로는 sgis_census_indicators/results/total_statistics/total_year=[연도]/total_adm_cd=[코드]/result.json
     * S3의 경로는 다음과 같이 진행
         * s3://[버킷명]/total_statistics/[파티션 키 설정]/result.json
         * 파티션 키는 "total_year" --> "total_adm_cd" 순서로 진행
@@ -165,31 +163,30 @@ def main():
         parser.error("-i n에는 -a와 -y가 모두 필요합니다.")
 
     load_dotenv()
-    years = range(2015, 2024) if args.initialization == "y" else [args.year]
+    if args.initialization == "y":
+        districts_by_year = (
+            (year, get_data_from_api(adm_cd="11", year=year))
+            for year in range(2015, 2024)
+        )
+        adm_cds_by_year = (
+            (year, sorted({row["adm_cd"] for row in districts or []}))
+            for year, districts in districts_by_year
+        )
+    else:
+        adm_cds_by_year = [(args.year, [args.adm_cd])]
+
     bucket_name = os.environ["S3_BUCKET"]
-    results_dir = Path(__file__).resolve().parent / "results" / "total_statics"
-    for year in years:
-        area_code = None if args.initialization == "y" else args.adm_cd
-        print(f"year={year}, area_code={area_code}", flush=True)
-        content = get_data_from_api(adm_cd=area_code, year=year)
-        if not content:
-            print(f"조회 결과가 없습니다. (year={year}, adm_cd={area_code})", flush=True)
-            continue
+    results_dir = Path(__file__).resolve().parent / "results"
+    for year, adm_cds in adm_cds_by_year:
+        for adm_cd in adm_cds:
+            rows = get_data_from_api(adm_cd=adm_cd, year=year)
+            if not rows:
+                continue
 
-        if area_code is None:
-            content_by_area = {}
-            for row in content:
-                partition_code = row["adm_cd"].ljust(5, "0")
-                content_by_area.setdefault(partition_code, []).append(row)
-        else:
-            content_by_area = {area_code: content}
-
-        for area_code, rows in content_by_area.items():
-            partition_path = f"total_year={year}/total_adm_cd={area_code}/result.json"
-            local_path = results_dir / partition_path
+            object_name = f"total_statistics/total_year={year}/total_adm_cd={adm_cd}/result.json"
+            local_path = results_dir / object_name
             local_path.parent.mkdir(parents=True, exist_ok=True)
             file_name = str(local_path)
-            object_name = f"total_statistics/{partition_path}"
             save_file(rows, file_name, "json")
             upload_to_s3(file_name, bucket_name, object_name)
 
